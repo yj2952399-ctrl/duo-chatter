@@ -1,12 +1,20 @@
-const TIMEOUT_MS = 12000;
-
-export async function aiLine({ cfg, persona, speakerName, otherName, transcript }) {
+export async function aiLine({
+  cfg,
+  persona,
+  speakerName,
+  otherName,
+  transcript,
+  temperature = 0.95,
+  maxTokens = 80,
+  maxChars = 90,
+  timeoutMs = 12000,
+}) {
   if (!cfg.ai.enabled) return null;
 
   const body = {
     model: cfg.ai.model,
-    temperature: 0.95,
-    max_tokens: 80,
+    temperature,
+    max_tokens: maxTokens,
     messages: [
       {
         role: 'system',
@@ -21,7 +29,7 @@ export async function aiLine({ cfg, persona, speakerName, otherName, transcript 
   };
 
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(`${cfg.ai.baseUrl}/chat/completions`, {
       method: 'POST',
@@ -33,7 +41,7 @@ export async function aiLine({ cfg, persona, speakerName, otherName, transcript 
     const json = await res.json();
     const text = json?.choices?.[0]?.message?.content?.trim();
     if (!text) return null;
-    return text.replace(/^["「]|["」]$/g, '').split('\n')[0].slice(0, 90);
+    return text.replace(/^["「]|["」]$/g, '').split('\n')[0].slice(0, maxChars);
   } catch {
     return null;
   } finally {
