@@ -48,9 +48,8 @@ function appIdOf(key) {
 
 // ---------------------------------------------------------------
 // コマンド登録
-// グローバル登録は反映まで最大1時間かかるため、
-// ギルドコマンドとして即時登録する。
-// 参加済み全鯖 + 新規参加鯖 + グローバル(フォールバック)の3経路で担保。
+// コマンドは A のみが持つ(B に登録すると同じコマンドが2個並び、
+// B は InteractionCreate を処理しないのでタイムアウトする)
 // ---------------------------------------------------------------
 const registering = new Set();
 
@@ -58,40 +57,48 @@ async function registerCommandsForGuild(guildId) {
   if (registering.has(guildId)) return;
   registering.add(guildId);
   try {
-    for (const key of ['a', 'b']) {
-      const appId = appIdOf(key);
-      if (!appId) {
-        log.warn(`[${guildId}] ${key.toUpperCase()} アプリIDを解決できません`);
-        continue;
-      }
-      const rest = new REST({ version: '10' }).setToken(config.tokens[key]);
-      await rest
-        .put(Routes.applicationGuildCommands(appId, guildId), { body: COMMANDS })
-        .catch((err) => log.warn(`[${guildId}] ${key.toUpperCase()} コマンド登録失敗: ${err.message}`));
+    const appId = appIdOf('a');
+    if (!appId) {
+      log.warn(`[${guildId}] A アプリIDを解決できません`);
+      return;
     }
-    log.info(`[${guildId}] コマンド登録完了`);
+    const rest = new REST({ version: '10' }).setToken(config.tokens.a);
+    await rest
+      .put(Routes.applicationGuildCommands(appId, guildId), { body: COMMANDS })
+      .catch((err) => log.warn(`[${guildId}] コマンド登録失敗: ${err.message}`));
   } finally {
     registering.delete(guildId);
   }
 }
 
 async function registerGlobalCommands() {
-  for (const key of ['a', 'b']) {
-    const appId = appIdOf(key);
-    if (!appId) {
-      log.warn(`${key.toUpperCase()} アプリIDを解決できません`);
-      continue;
-    }
-    const rest = new REST({ version: '10' }).setToken(config.tokens[key]);
-    await rest
-      .put(Routes.applicationCommands(appId), { body: COMMANDS })
-      .catch((err) => log.warn(`${key.toUpperCase()} グローバルコマンド登録失敗: ${err.message}`));
+  const appId = appIdOf('a');
+  if (!appId) {
+    log.warn('A アプリIDを解決できません');
+    return;
   }
-  log.info('グローバルコマンド登録完了(反映に時間がかかる場合あり)');
+  const rest = new REST({ version: '10' }).setToken(config.tokens.a);
+  await rest
+    .put(Routes.applicationCommands(appId), { body: COMMANDS })
+    .catch((err) => log.warn(`グローバルコマンド登録失敗: ${err.message}`));
+}
+
+// B 側に残っている古いコマンドを消す(重複表示の解消)
+async function clearStaleBCommands(guildIds) {
+  const appId = appIdOf('b');
+  if (!appId) return;
+  const rest = new REST({ version: '10' }).setToken(config.tokens.b);
+  await rest
+    .put(Routes.applicationCommands(appId), { body: [] })
+    .catch((err) => log.warn(`B グローバルコマンド削除失敗: ${err.message}`));
+  for (const guildId of guildIds) {
+    await rest
+      .put(Routes.applicationGuildCommands(appId, guildId), { body: [] })
+      .catch((err) => log.warn(`[${guildId}] B コマンド削除失敗: ${err.message}`));
+  }
 }
 
 async function registerCommands() {
-  // 両botのキャッシュを合算して重複排除
   const guildIds = new Set();
   for (const client of Object.values(bots)) {
     for (const guild of client.guilds.cache.values()) guildIds.add(guild.id);
@@ -100,6 +107,7 @@ async function registerCommands() {
     log.warn('参加済みサーバーがありません。招待URLに applications.commands スコープが必要です。');
     return;
   }
+  await clearStaleBCommands(guildIds);
   await registerGlobalCommands();
   for (const guildId of guildIds) await registerCommandsForGuild(guildId);
   log.info(`コマンド登録: ${guildIds.size}サーバー`);
@@ -124,11 +132,32 @@ const onReady = (key) => async () => {
 bots.a.once(Events.ClientReady, onReady('a'));
 bots.b.once(Events.ClientReady, onReady('b'));
 
-bots.a.on(Events.InteractionCreate, (i) => {
-  handleInteraction(i, { manager }).catch((err) => log.error(`interaction: ${err.message}`));
+// 例外時も必ず応答して「応答しませんでした」を防ぐ
+bots.a.on(Events.InteractionCreate, async (i) => {
+  try {
+    await handleInteraction(i, { manager });
+  } catch (err) {
+    log.error(`interaction: ${err.message}`);
+    if (!i.isRepliable()) return;
+    const body = { content: `エラー: ${err.message}`, ephemeral: true };
+    try {
+      if (i.deferred || i.replied) await i.editReply(body);
+      else await i.reply(body);
+    } catch (e) {
+      log.warn(`interaction 応答失敗: ${e.message}`);
+    }
+  }
 });
 
-// 参加した鯖にその場でコマンドを登録(グローバル反映待ちを回避)
+// B が押された場合の保険(登録はAのみだが、Bに残骸があっても応答できる)
+bots.b.on(Events.InteractionCreate, async (i) => {
+  try {
+    await handleInteraction(i, { manager });
+  } catch (err) {
+    log.error(`interaction(b): ${err.message}`);
+  }
+});
+
 bots.a.on(Events.GuildCreate, async (guild) => {
   log.info(`参加: ${guild.name} (${guild.id})`);
   await registerCommandsForGuild(guild.id);
