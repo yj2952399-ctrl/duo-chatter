@@ -1,4 +1,5 @@
 import { Engine } from './engine.js';
+import { applyPatch, clearSettings, resolveSettings } from './settings.js';
 
 export class Manager {
   #engines = new Map();
@@ -66,6 +67,26 @@ export class Manager {
   async say(guildId, channelId, text, as) {
     const engine = await this.#engineFor(guildId);
     return engine.say(channelId, text, as);
+  }
+
+  // --- 設定 ---
+  async settingsFor(guildId) {
+    const guildStore = await this.store.loadGuild(guildId);
+    return resolveSettings(guildStore, this.cfg);
+  }
+
+  async updateSettings(guildId, patch) {
+    const guildStore = await this.store.loadGuild(guildId);
+    const next = applyPatch(guildStore, this.cfg, patch);
+    this.#engines.get(guildId)?.refreshSettings();
+    return next;
+  }
+
+  async resetSettings(guildId) {
+    const guildStore = await this.store.loadGuild(guildId);
+    clearSettings(guildStore);
+    this.#engines.get(guildId)?.refreshSettings();
+    return resolveSettings(guildStore, this.cfg);
   }
 
   forget(guildId) {
