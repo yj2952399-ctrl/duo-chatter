@@ -108,7 +108,7 @@ const PERSONA = {
   b: { suffix: ['', 'ね', 'と思う', 'かも'], prefix: ['', 'たしかに、', 'うーん、', 'そうだね、'] },
 };
 
-const recent = new Map(); // topicId:kind -> 直近に使った文
+const recent = new Map();
 
 export function pickTopic(excludeId) {
   const pool = TOPICS.filter((t) => t.id !== excludeId);
