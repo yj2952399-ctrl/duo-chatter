@@ -1,6 +1,6 @@
 import { PermissionFlagsBits } from 'discord.js';
 import { sleep, randomInt, pick, chance } from './util.js';
-import { pickTopic, phaseOf, nextLine, applyPersona } from './brain/corpus.js';
+import { pickTopic, phaseOf, nextLine, applyPersona, buildPool } from './brain/corpus.js';
 import { aiLine } from './brain/ai.js';
 import { inQuietHours } from './config.js';
 import { resolveSettings } from './settings.js';
@@ -139,6 +139,7 @@ export class Engine {
       topicLength: 0,
       lastSpeaker: null,
       lastMessageId: null,
+      recentTopics: [],
     };
     this.store.patch({ running: true, channelId, startedAt: this.#session.startedAt });
     this.log.info(`[${this.guildId}] 会話開始 channel=${channelId} by=${by}`);
@@ -214,11 +215,18 @@ export class Engine {
     const st = this.settings;
 
     if (!s.topic || s.phase >= s.topicLength) {
-      s.topic = pickTopic(s.topic?.id);
+      const pool = buildPool(st.disabledCategories, st.customTopics);
+      s.topic = pickTopic({
+        excludeId: s.topic?.id,
+        recentIds: s.recentTopics.slice(-st.topicMemory),
+        pool,
+      });
       s.phase = 0;
       s.topicLength = st.topicLengthMin === st.topicLengthMax
         ? st.topicLengthMin
         : randomInt(st.topicLengthMin, st.topicLengthMax);
+      s.recentTopics.push(s.topic.id);
+      if (s.recentTopics.length > 40) s.recentTopics.shift();
     }
 
     const speaker = s.lastSpeaker
