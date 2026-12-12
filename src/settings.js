@@ -7,6 +7,7 @@ export const DEFAULTS = {
   topicLengthMin: 4,
   topicLengthMax: 7,
   historyDepth: 8,
+  topicMemory: 12,
   reactChance: 0.18,
   repeatChance: 0.12,
   quietHours: null,
@@ -19,6 +20,8 @@ export const DEFAULTS = {
   aiMaxTokens: 80,
   aiMaxChars: 90,
   aiTimeoutMs: 12000,
+  customTopics: [],
+  disabledCategories: [],
 };
 
 export const SPEED_PRESETS = {
@@ -44,9 +47,20 @@ export function resolveSettings(store, cfg) {
 
 function normalizeQuiet(v) {
   if (v === null || v === undefined) return null;
-  const from = clamp(v.from, 0, 23);
-  const to = clamp(v.to, 0, 23);
-  return { from, to };
+  return { from: clamp(v.from, 0, 23), to: clamp(v.to, 0, 23) };
+}
+
+function normalizeCustomTopic(t) {
+  const lines = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x.trim()).slice(0, 6) : []);
+  return {
+    id: typeof t.id === 'string' ? t.id : undefined,
+    label: String(t.label).trim().slice(0, 40),
+    open: lines(t.open),
+    react: lines(t.react),
+    expand: lines(t.expand),
+    agree: lines(t.agree),
+    close: lines(t.close),
+  };
 }
 
 export function sanitizePatch(patch) {
@@ -71,6 +85,9 @@ export function sanitizePatch(patch) {
         break;
       case 'historyDepth':
         if (n !== null) out[key] = clamp(n, 1, 20);
+        break;
+      case 'topicMemory':
+        if (n !== null) out[key] = clamp(n, 0, 40);
         break;
       case 'reactChance':
       case 'repeatChance':
@@ -101,6 +118,14 @@ export function sanitizePatch(patch) {
       case 'toneA':
       case 'toneB':
         out[key] = raw === 'b' ? 'b' : 'a';
+        break;
+      case 'disabledCategories':
+        out[key] = Array.isArray(raw) ? raw.filter((c) => typeof c === 'string') : [];
+        break;
+      case 'customTopics':
+        out[key] = Array.isArray(raw)
+          ? raw.filter((t) => t && typeof t.label === 'string' && t.label.trim()).map(normalizeCustomTopic).slice(0, 100)
+          : [];
         break;
       default:
         break;
