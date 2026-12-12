@@ -27,11 +27,72 @@ const bots = {
 };
 const manager = new Manager({ bots, cfg: config, store, log });
 
+// ---------------------------------------------------------------
+// コマンド登録
+// グローバル登録は反映まで最大1時間かかるため、
+// ギルドコマンドとして即時登録する。
+// 参加済み全鯖 + 新規参加鯖 + グローバル(フォールバック)の3経路で担保。
+// ---------------------------------------------------------------
+const registering = new Set();
+
+function appIdOf(key) {
+  return config.tokens[key].split('.')[0];
+}
+
+async function registerCommandsForGuild(guildId) {
+  if (registering.has(guildId)) return;
+  registering.add(guildId);
+  try {
+    for (const key of ['a', 'b']) {
+      const rest = new REST({ version: '10' }).setToken(config.tokens[key]);
+      await rest
+        .put(Routes.applicationGuildCommands(appIdOf(key), guildId), { body: COMMANDS })
+        .catch((err) => log.warn(`[${guildId}] ${key.toUpperCase()} コマンド登録失敗: ${err.message}`));
+    }
+    log.info(`[${guildId}] コマンド登録完了`);
+  } finally {
+    registering.delete(guildId);
+  }
+}
+
+async function registerGlobalCommands() {
+  for (const key of ['a', 'b']) {
+    const rest = new REST({ version: '10' }).setToken(config.tokens[key]);
+    await rest
+      .put(Routes.applicationCommands(appIdOf(key)), { body: COMMANDS })
+      .catch((err) => log.warn(`${key.toUpperCase()} グローバルコマンド登録失敗: ${err.message}`));
+  }
+  log.info('グローバルコマンド登録完了(反映に時間がかかる場合あり)');
+}
+
+async function registerCommands() {
+  // 両botのキャッシュを合算して重複排除
+  const guildIds = new Set();
+  for (const client of Object.values(bots)) {
+    for (const guild of client.guilds.cache.values()) guildIds.add(guild.id);
+  }
+  if (!guildIds.size) {
+    log.warn('参加済みサーバーがありません。招待URLに applications.commands スコープが必要です。');
+    return;
+  }
+  await registerGlobalCommands();
+  for (const guildId of guildIds) await registerCommandsForGuild(guildId);
+  log.info(`コマンド登録: ${guildIds.size}サーバー`);
+}
+
 let readyCount = 0;
+let commandsReady = false;
+
 const onReady = (key) => async () => {
   log.info(`${key.toUpperCase()} 起動: ${bots[key].user.tag}`);
   readyCount += 1;
   if (readyCount < 2) return;
+
+  if (!commandsReady) {
+    commandsReady = true;
+    await registerCommands().catch((err) => log.error(`コマンド登録: ${err.message}`));
+  }
+
   if (config.autoStart) await manager.restoreAll();
 };
 
@@ -45,13 +106,7 @@ bots.a.on(Events.InteractionCreate, (i) => {
 // 参加した鯖にその場でコマンドを登録(グローバル反映待ちを回避)
 bots.a.on(Events.GuildCreate, async (guild) => {
   log.info(`参加: ${guild.name} (${guild.id})`);
-  for (const key of ['a', 'b']) {
-    const rest = new REST({ version: '10' }).setToken(config.tokens[key]);
-    const appId = config.tokens[key].split('.')[0];
-    await rest
-      .put(Routes.applicationGuildCommands(appId, guild.id), { body: COMMANDS })
-      .catch((err) => log.warn(`[${guild.id}] コマンド登録失敗: ${err.message}`));
-  }
+  await registerCommandsForGuild(guild.id);
 });
 
 bots.a.on(Events.GuildDelete, (guild) => {
