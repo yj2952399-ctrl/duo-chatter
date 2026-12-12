@@ -3,6 +3,7 @@ import { sleep, randomInt, pick, chance } from './util.js';
 import { pickTopic, phaseOf, nextLine, applyPersona } from './brain/corpus.js';
 import { aiLine } from './brain/ai.js';
 import { inQuietHours } from './config.js';
+import { resolveSettings } from './settings.js';
 
 const REACTIONS = ['👍', '😂', '🤔', '👀', '🔥', '✨', '🙌', '😅'];
 const NAMES = { a: 'A', b: 'B' };
@@ -34,6 +35,7 @@ export class Engine {
   #session = null;
   #channels = new Map();
   #history = [];
+  #wake = null;
 
   constructor({ bots, cfg, store, log, guildId }) {
     this.bots = bots;
@@ -41,6 +43,7 @@ export class Engine {
     this.store = store;
     this.log = log;
     this.guildId = guildId;
+    this.settings = resolveSettings(store, cfg);
   }
 
   get running() {
@@ -51,7 +54,40 @@ export class Engine {
     return this.#session;
   }
 
-  /** 対象チャンネルを両方のbotが使えるか検査する */
+  /** 設定変更を即時反映する */
+  refreshSettings() {
+    this.settings = resolveSettings(this.store, this.cfg);
+    this.#wake?.();
+  }
+
+  #wait(ms, signal) {
+    if (signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', finish);
+        if (this.#wake === finish) this.#wake = null;
+        resolve();
+      };
+      const timer = setTimeout(finish, Math.max(0, ms));
+      this.#wake = finish;
+      signal?.addEventListener('abort', finish, { once: true });
+    });
+  }
+
+  #delay() {
+    const { minDelayMs, maxDelayMs } = this.settings;
+    return minDelayMs === maxDelayMs ? minDelayMs : randomInt(minDelayMs, maxDelayMs);
+  }
+
+  #typingDelay() {
+    const { typingMinMs, typingMaxMs } = this.settings;
+    return typingMinMs === typingMaxMs ? typingMinMs : randomInt(typingMinMs, typingMaxMs);
+  }
+
   async checkChannel(channelId) {
     const channel = await this.#resolveAnyChannel(channelId);
     if (!channel) throw new Error('チャンネルが見つかりません(両方のbotが参加・閲覧できるか確認してください)');
@@ -90,6 +126,7 @@ export class Engine {
     if (report.missing.length) throw new BotMissingError(report.missing[0]);
     if (report.denied.length) throw new MissingPermissionError(report.denied[0]);
 
+    this.settings = resolveSettings(this.store, this.cfg);
     this.#abort = new AbortController();
     this.#running = true;
     this.#history = [];
@@ -118,6 +155,7 @@ export class Engine {
     this.#running = false;
     this.#abort?.abort();
     this.#abort = null;
+    this.#wake?.();
     this.store.patch({ running: false, stoppedAt: Date.now(), stopReason: reason });
     this.log.info(`[${this.guildId}] 会話停止 reason=${reason}`);
     return true;
@@ -127,7 +165,7 @@ export class Engine {
     const speaker = as === 'a' || as === 'b' ? as : chance(0.5) ? 'a' : 'b';
     const channel = await this.#channelFor(speaker, channelId);
     await channel.sendTyping().catch(() => {});
-    await sleep(randomInt(1200, 3200));
+    await sleep(this.#typingDelay());
     return channel.send({ content: text, allowedMentions: { parse: [] } });
   }
 
@@ -152,35 +190,39 @@ export class Engine {
   async #loop() {
     const signal = this.#abort.signal;
     while (this.#running && !signal.aborted) {
-      if (this.cfg.maxTurns && this.#session.turns >= this.cfg.maxTurns) {
+      const st = this.settings;
+      if (st.maxTurns && this.#session.turns >= st.maxTurns) {
         this.stop('maxTurns');
         break;
       }
-      if (inQuietHours(this.cfg)) {
-        await sleep(60_000, signal);
+      if (inQuietHours(st)) {
+        await this.#wait(60_000, signal);
         continue;
       }
       try {
         await this.#turn(signal);
       } catch (err) {
         this.log.warn(`[${this.guildId}] turn失敗: ${err.message}`);
-        await sleep(15_000, signal);
+        await this.#wait(15_000, signal);
       }
-      await sleep(randomInt(this.cfg.minDelayMs, this.cfg.maxDelayMs), signal);
+      await this.#wait(this.#delay(), signal);
     }
   }
 
   async #turn(signal) {
     const s = this.#session;
+    const st = this.settings;
 
     if (!s.topic || s.phase >= s.topicLength) {
       s.topic = pickTopic(s.topic?.id);
       s.phase = 0;
-      s.topicLength = randomInt(4, 7);
+      s.topicLength = st.topicLengthMin === st.topicLengthMax
+        ? st.topicLengthMin
+        : randomInt(st.topicLengthMin, st.topicLengthMax);
     }
 
     const speaker = s.lastSpeaker
-      ? chance(0.12)
+      ? chance(st.repeatChance)
         ? s.lastSpeaker
         : s.lastSpeaker === 'a'
           ? 'b'
@@ -193,29 +235,36 @@ export class Engine {
 
     const transcript =
       this.#history
-        .slice(-8)
+        .slice(-st.historyDepth)
         .map((h) => `${NAMES[h.by]}: ${h.text}`)
         .join('\n') || '(まだ会話なし)';
 
-    let text = await aiLine({
-      cfg: this.cfg,
-      persona: speaker === 'a' ? 'ゆるい・短文・たまに絵文字' : '丁寧め・やや長文・相槌が多い',
-      speakerName: NAMES[speaker],
-      otherName: NAMES[other],
-      transcript,
-    });
+    let text = null;
+    if (st.aiEnabled && this.cfg.ai.enabled) {
+      text = await aiLine({
+        cfg: this.cfg,
+        persona: speaker === 'a' ? st.personaA : st.personaB,
+        speakerName: NAMES[speaker],
+        otherName: NAMES[other],
+        transcript,
+        temperature: st.aiTemperature,
+        maxTokens: st.aiMaxTokens,
+        maxChars: st.aiMaxChars,
+        timeoutMs: st.aiTimeoutMs,
+      });
+    }
 
     if (!text) text = nextLine({ topic: s.topic, phase, otherName: NAMES[other] });
-    text = applyPersona(speaker, text, this.cfg.personas);
+    text = applyPersona(speaker, text, { a: st.toneA, b: st.toneB });
 
     const channel = await this.#channelFor(speaker, s.channelId);
     await channel.sendTyping().catch(() => {});
-    await sleep(randomInt(this.cfg.minDelayMs, this.cfg.maxDelayMs), signal);
+    await this.#wait(this.#typingDelay(), signal);
     if (signal.aborted) return;
 
     const msg = await channel.send({ content: text, allowedMentions: { parse: [] } });
 
-    if (chance(0.18) && s.lastMessageId && s.lastMessageId !== msg.id) {
+    if (chance(st.reactChance) && s.lastMessageId && s.lastMessageId !== msg.id) {
       const prevChannel = await this.#channelFor(other, s.channelId).catch(() => null);
       const target = await prevChannel?.messages.fetch(s.lastMessageId).catch(() => null);
       await target?.react(pick(REACTIONS)).catch(() => {});
