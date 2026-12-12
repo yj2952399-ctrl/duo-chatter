@@ -11,12 +11,12 @@ function parseQuiet(raw) {
 
 export const config = {
   tokens: { a: process.env.TOKEN_A ?? '', b: process.env.TOKEN_B ?? '' },
-  channelId: process.env.CHANNEL_ID || null,
   guildId: process.env.GUILD_ID || null,
   autoStart: (process.env.AUTO_START ?? 'true') !== 'false',
   minDelayMs: num(process.env.MIN_DELAY_MS, 9000),
   maxDelayMs: num(process.env.MAX_DELAY_MS, 45000),
   maxTurns: num(process.env.MAX_TURNS, 0),
+  maxActiveGuilds: num(process.env.MAX_ACTIVE_GUILDS, 20),
   quietHours: parseQuiet(process.env.QUIET_HOURS),
   personas: {
     a: process.env.PERSONA_A ?? 'a',
@@ -44,5 +44,6 @@ export function validate(cfg) {
   if (cfg.tokens.a && cfg.tokens.a === cfg.tokens.b) errors.push('TOKEN_A と TOKEN_B が同じ');
   if (cfg.minDelayMs > cfg.maxDelayMs) errors.push('MIN_DELAY_MS > MAX_DELAY_MS');
   if (cfg.minDelayMs < 3000) errors.push('MIN_DELAY_MS は3000以上を推奨(レート制限回避)');
+  if (cfg.maxActiveGuilds < 1) errors.push('MAX_ACTIVE_GUILDS は1以上');
   return errors;
 }
