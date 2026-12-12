@@ -28,6 +28,25 @@ const bots = {
 const manager = new Manager({ bots, cfg: config, store, log });
 
 // ---------------------------------------------------------------
+// アプリIDの解決
+// 新形式トークンは先頭セグメントが base64url(appId) なのでデコードする。
+// ready 後は client.user.id を優先。
+// ---------------------------------------------------------------
+function decodeAppId(token) {
+  const head = String(token).split('.')[0] ?? '';
+  if (/^\d{17,20}$/.test(head)) return head;
+  const b64 = head.replace(/-/g, '+').replace(/_/g, '/');
+  const decoded = Buffer.from(b64, 'base64').toString('ascii').trim();
+  return /^\d{17,20}$/.test(decoded) ? decoded : null;
+}
+
+function appIdOf(key) {
+  const live = bots[key].user?.id ?? bots[key].application?.id;
+  if (live) return live;
+  return decodeAppId(config.tokens[key]);
+}
+
+// ---------------------------------------------------------------
 // コマンド登録
 // グローバル登録は反映まで最大1時間かかるため、
 // ギルドコマンドとして即時登録する。
@@ -35,18 +54,19 @@ const manager = new Manager({ bots, cfg: config, store, log });
 // ---------------------------------------------------------------
 const registering = new Set();
 
-function appIdOf(key) {
-  return config.tokens[key].split('.')[0];
-}
-
 async function registerCommandsForGuild(guildId) {
   if (registering.has(guildId)) return;
   registering.add(guildId);
   try {
     for (const key of ['a', 'b']) {
+      const appId = appIdOf(key);
+      if (!appId) {
+        log.warn(`[${guildId}] ${key.toUpperCase()} アプリIDを解決できません`);
+        continue;
+      }
       const rest = new REST({ version: '10' }).setToken(config.tokens[key]);
       await rest
-        .put(Routes.applicationGuildCommands(appIdOf(key), guildId), { body: COMMANDS })
+        .put(Routes.applicationGuildCommands(appId, guildId), { body: COMMANDS })
         .catch((err) => log.warn(`[${guildId}] ${key.toUpperCase()} コマンド登録失敗: ${err.message}`));
     }
     log.info(`[${guildId}] コマンド登録完了`);
@@ -57,9 +77,14 @@ async function registerCommandsForGuild(guildId) {
 
 async function registerGlobalCommands() {
   for (const key of ['a', 'b']) {
+    const appId = appIdOf(key);
+    if (!appId) {
+      log.warn(`${key.toUpperCase()} アプリIDを解決できません`);
+      continue;
+    }
     const rest = new REST({ version: '10' }).setToken(config.tokens[key]);
     await rest
-      .put(Routes.applicationCommands(appIdOf(key)), { body: COMMANDS })
+      .put(Routes.applicationCommands(appId), { body: COMMANDS })
       .catch((err) => log.warn(`${key.toUpperCase()} グローバルコマンド登録失敗: ${err.message}`));
   }
   log.info('グローバルコマンド登録完了(反映に時間がかかる場合あり)');
