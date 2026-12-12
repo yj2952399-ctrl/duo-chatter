@@ -1,5 +1,6 @@
 import { PermissionFlagsBits } from 'discord.js';
 import { BotMissingError, MissingPermissionError, inviteFor } from './engine.js';
+import { SPEED_PRESETS } from './settings.js';
 
 function describe(err) {
   if (err instanceof BotMissingError) {
@@ -8,15 +9,172 @@ function describe(err) {
   return err.message;
 }
 
-export async function handleInteraction(interaction, { manager }) {
-  if (!interaction.isChatInputCommand() || interaction.commandName !== 'duo') return;
+function guard(interaction) {
   if (!interaction.guildId) {
-    return interaction.reply({ content: 'サーバー内でのみ使えます', ephemeral: true });
+    interaction.reply({ content: 'サーバー内でのみ使えます', ephemeral: true });
+    return false;
   }
   if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
-    return interaction.reply({ content: 'サーバー管理権限が必要です', ephemeral: true });
+    interaction.reply({ content: 'サーバー管理権限が必要です', ephemeral: true });
+    return false;
+  }
+  return true;
+}
+
+const sec = (ms) => `${(ms / 1000).toFixed(ms % 1000 === 0 ? 0 : 1)}秒`;
+const pct = (v) => `${Math.round(v * 100)}%`;
+
+function summary(s, cfg) {
+  const quiet = s.quietHours ? `${s.quietHours.from}時〜${s.quietHours.to}時` : 'なし';
+  return [
+    '```',
+    `間隔        : ${sec(s.minDelayMs)} 〜 ${sec(s.maxDelayMs)}`,
+    `タイピング  : ${sec(s.typingMinMs)} 〜 ${sec(s.typingMaxMs)}`,
+    `最大発言数  : ${s.maxTurns ? `${s.maxTurns}回` : '無制限'}`,
+    `話題の長さ  : ${s.topicLengthMin} 〜 ${s.topicLengthMax} 発言`,
+    `リアクション: ${pct(s.reactChance)}`,
+    `連投        : ${pct(s.repeatChance)}`,
+    `履歴参照    : 直近 ${s.historyDepth} 発言`,
+    `静かな時間  : ${quiet}`,
+    `AI          : ${s.aiEnabled ? '有効' : '無効'}${cfg.ai.enabled ? '' : ' (API未設定)'}`,
+    `AI調整      : temp ${s.aiTemperature} / ${s.aiMaxTokens}tok / ${s.aiMaxChars}字 / ${s.aiTimeoutMs}ms`,
+    `人格A       : ${s.personaA}`,
+    `人格B       : ${s.personaB}`,
+    `同鯖上限    : ${cfg.maxActiveGuilds}サーバー(全体設定)`,
+    '```',
+  ].join('\n');
+}
+
+async function handleConfig(interaction, { manager }) {
+  if (!guard(interaction)) return;
+  const guildId = interaction.guildId;
+  const sub = interaction.options.getSubcommand();
+  const opt = (name) => interaction.options.getNumber(name);
+  const int = (name) => interaction.options.getInteger(name);
+  const cfg = manager.cfg;
+
+  let patch = null;
+  let note = '';
+
+  switch (sub) {
+    case 'show':
+      return interaction.reply({ content: summary(await manager.settingsFor(guildId), cfg), ephemeral: true });
+    case 'reset': {
+      const s = await manager.resetSettings(guildId);
+      return interaction.reply({ content: `初期値に戻しました。\n${summary(s, cfg)}`, ephemeral: true });
+    }
+    case 'speed': {
+      const preset = interaction.options.getString('preset', true);
+      if (preset === 'custom') {
+        const min = opt('min');
+        const max = opt('max');
+        if (!min || !max) {
+          return interaction.reply({ content: 'custom には min と max(秒)が必要です', ephemeral: true });
+        }
+        patch = { minDelayMs: min * 1000, maxDelayMs: max * 1000 };
+        note = '任意の間隔に設定しました';
+      } else {
+        patch = SPEED_PRESETS[preset];
+        note = `プリセット「${preset}」を適用しました`;
+      }
+      break;
+    }
+    case 'interval': {
+      const min = opt('min', true);
+      const max = opt('max', true);
+      patch = { minDelayMs: min * 1000, maxDelayMs: max * 1000 };
+      note = '発言間隔を変更しました';
+      break;
+    }
+    case 'maxturns': {
+      const count = int('count', true);
+      patch = { maxTurns: count };
+      note = count ? `最大${count}回で自動停止します` : '無制限にしました';
+      break;
+    }
+    case 'typing': {
+      patch = { typingMinMs: opt('min', true), typingMaxMs: opt('max', true) };
+      note = 'タイピング時間を変更しました';
+      break;
+    }
+    case 'reactchance': {
+      patch = { reactChance: opt('percent', true) / 100 };
+      note = 'リアクション確率を変更しました';
+      break;
+    }
+    case 'repeatchance': {
+      patch = { repeatChance: opt('percent', true) / 100 };
+      note = '連投確率を変更しました';
+      break;
+    }
+    case 'topiclength': {
+      patch = { topicLengthMin: int('min', true), topicLengthMax: int('max', true) };
+      note = '1話題あたりの発言数を変更しました';
+      break;
+    }
+    case 'historydepth': {
+      patch = { historyDepth: int('depth', true) };
+      note = 'AIが参照する履歴数を変更しました';
+      break;
+    }
+    case 'quiethours': {
+      if (interaction.options.getBoolean('off')) {
+        patch = { quietHours: null };
+        note = '静かな時間を解除しました';
+      } else {
+        const from = int('from', true);
+        const to = int('to', true);
+        patch = { quietHours: { from, to } };
+        note = `${from}時〜${to}時の間は発言しません`;
+      }
+      break;
+    }
+    case 'persona': {
+      const bot = interaction.options.getString('bot', true);
+      const style = interaction.options.getString('style', true);
+      const tone = interaction.options.getString('tone');
+      patch = bot === 'a' ? { personaA: style } : { personaB: style };
+      if (tone) patch[bot === 'a' ? 'toneA' : 'toneB'] = tone;
+      note = `bot ${bot.toUpperCase()} の人格を変更しました`;
+      break;
+    }
+    case 'ai': {
+      patch = { aiEnabled: interaction.options.getBoolean('enabled', true) };
+      note = patch.aiEnabled ? 'AI生成を有効にしました' : 'テンプレート生成のみにしました';
+      break;
+    }
+    case 'aituning': {
+      patch = {};
+      for (const [name, key] of [
+        ['temperature', 'aiTemperature'],
+        ['max_tokens', 'aiMaxTokens'],
+        ['max_chars', 'aiMaxChars'],
+        ['timeout_ms', 'aiTimeoutMs'],
+      ]) {
+        const v = opt(name);
+        if (v !== null) patch[key] = v;
+      }
+      if (!Object.keys(patch).length) {
+        return interaction.reply({ content: '変更する項目を1つ以上指定してください', ephemeral: true });
+      }
+      note = 'AIパラメータを変更しました';
+      break;
+    }
+    default:
+      return;
   }
 
+  const s = await manager.updateSettings(guildId, patch);
+  return interaction.reply({ content: `${note}\n${summary(s, cfg)}`, ephemeral: true });
+}
+
+export async function handleInteraction(interaction, ctx) {
+  if (!interaction.isChatInputCommand()) return;
+  if (interaction.commandName === 'duo-config') return handleConfig(interaction, ctx);
+  if (interaction.commandName !== 'duo') return;
+  if (!guard(interaction)) return;
+
+  const { manager } = ctx;
   const guildId = interaction.guildId;
   const store = await manager.store.loadGuild(guildId);
   const sub = interaction.options.getSubcommand();
@@ -85,8 +243,11 @@ export async function handleInteraction(interaction, { manager }) {
       });
     }
     const mins = Math.floor((Date.now() - s.startedAt) / 60000);
+    const cfgS = await manager.settingsFor(guildId);
     return interaction.reply({
-      content: `稼働中 <#${s.channelId}>\n話題: ${s.topic?.label ?? '-'}\n発言数: ${s.turns}\n経過: ${mins}分\n全体稼働: ${manager.activeCount}サーバー`,
+      content:
+        `稼働中 <#${s.channelId}>\n話題: ${s.topic?.label ?? '-'}\n発言数: ${s.turns}\n経過: ${mins}分\n` +
+        `全体稼働: ${manager.activeCount}サーバー\n間隔: ${sec(cfgS.minDelayMs)}〜${sec(cfgS.maxDelayMs)}`,
       ephemeral: true,
     });
   }
@@ -123,7 +284,7 @@ export const COMMANDS = [
   {
     name: 'duo',
     description: '2体のbotによる自動会話を操作します',
-    defaultMemberPermissions: PermissionFlagsBits.ManageGuild.toString(), // ← ここ
+    defaultMemberPermissions: PermissionFlagsBits.ManageGuild.toString(),
     options: [
       {
         type: 1,
@@ -158,6 +319,142 @@ export const COMMANDS = [
         ],
       },
       { type: 1, name: 'invite', description: '招待リンクを表示' },
+    ],
+  },
+  {
+    name: 'duo-config',
+    description: '会話の頻度・間隔などの詳細設定',
+    defaultMemberPermissions: PermissionFlagsBits.ManageGuild.toString(),
+    options: [
+      { type: 1, name: 'show', description: '現在の設定を表示' },
+      { type: 1, name: 'reset', description: '設定を初期値に戻す' },
+      {
+        type: 1,
+        name: 'speed',
+        description: '会話の速さをプリセットで変更',
+        options: [
+          {
+            type: 3,
+            name: 'preset',
+            description: 'プリセット',
+            required: true,
+            choices: [
+              { name: 'fast (3〜10秒)', value: 'fast' },
+              { name: 'normal (9〜45秒)', value: 'normal' },
+              { name: 'slow (30〜120秒)', value: 'slow' },
+              { name: 'chill (60〜300秒)', value: 'chill' },
+              { name: 'custom (min/max指定)', value: 'custom' },
+            ],
+          },
+          { type: 10, name: 'min', description: 'custom用: 最小間隔(秒)' },
+          { type: 10, name: 'max', description: 'custom用: 最大間隔(秒)' },
+        ],
+      },
+      {
+        type: 1,
+        name: 'interval',
+        description: '発言間隔を秒で直接指定',
+        options: [
+          { type: 10, name: 'min', description: '最小間隔(秒)', required: true },
+          { type: 10, name: 'max', description: '最大間隔(秒)', required: true },
+        ],
+      },
+      {
+        type: 1,
+        name: 'maxturns',
+        description: 'この回数発言したら自動停止(0で無制限)',
+        options: [{ type: 4, name: 'count', description: '回数', required: true, min_value: 0 }],
+      },
+      {
+        type: 1,
+        name: 'typing',
+        description: 'タイピング表示の長さ(ms)',
+        options: [
+          { type: 10, name: 'min', description: '最小(ms)', required: true },
+          { type: 10, name: 'max', description: '最大(ms)', required: true },
+        ],
+      },
+      {
+        type: 1,
+        name: 'reactchance',
+        description: '相手の発言にリアクションする確率(%)',
+        options: [{ type: 10, name: 'percent', description: '0〜100', required: true }],
+      },
+      {
+        type: 1,
+        name: 'repeatchance',
+        description: '同じbotが連投する確率(%)',
+        options: [{ type: 10, name: 'percent', description: '0〜100', required: true }],
+      },
+      {
+        type: 1,
+        name: 'topiclength',
+        description: '1つの話題を続ける発言数',
+        options: [
+          { type: 4, name: 'min', description: '最小', required: true, min_value: 1, max_value: 20 },
+          { type: 4, name: 'max', description: '最大', required: true, min_value: 1, max_value: 20 },
+        ],
+      },
+      {
+        type: 1,
+        name: 'historydepth',
+        description: 'AIが参照する直近の発言数',
+        options: [{ type: 4, name: 'depth', description: '1〜20', required: true, min_value: 1, max_value: 20 }],
+      },
+      {
+        type: 1,
+        name: 'quiethours',
+        description: '発言しない時間帯を設定',
+        options: [
+          { type: 4, name: 'from', description: '開始時(0〜23)', min_value: 0, max_value: 23 },
+          { type: 4, name: 'to', description: '終了時(0〜23)', min_value: 0, max_value: 23 },
+          { type: 5, name: 'off', description: '設定を解除する' },
+        ],
+      },
+      {
+        type: 1,
+        name: 'persona',
+        description: 'botの人格を変更',
+        options: [
+          {
+            type: 3,
+            name: 'bot',
+            description: '対象',
+            required: true,
+            choices: [
+              { name: 'A', value: 'a' },
+              { name: 'B', value: 'b' },
+            ],
+          },
+          { type: 3, name: 'style', description: '性格の説明', required: true },
+          {
+            type: 3,
+            name: 'tone',
+            description: '語尾のノリ',
+            choices: [
+              { name: 'a (ラフ)', value: 'a' },
+              { name: 'b (丁寧)', value: 'b' },
+            ],
+          },
+        ],
+      },
+      {
+        type: 1,
+        name: 'ai',
+        description: 'AI生成の有効/無効',
+        options: [{ type: 5, name: 'enabled', description: '有効にするか', required: true }],
+      },
+      {
+        type: 1,
+        name: 'aituning',
+        description: 'AIパラメータの微調整',
+        options: [
+          { type: 10, name: 'temperature', description: '0〜2' },
+          { type: 4, name: 'max_tokens', description: '16〜512' },
+          { type: 4, name: 'max_chars', description: '10〜500' },
+          { type: 4, name: 'timeout_ms', description: '1000〜60000' },
+        ],
+      },
     ],
   },
 ];
