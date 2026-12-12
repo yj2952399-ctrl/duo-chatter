@@ -69,7 +69,6 @@ export class Manager {
     return engine.say(channelId, text, as);
   }
 
-  // --- 設定 ---
   async settingsFor(guildId) {
     const guildStore = await this.store.loadGuild(guildId);
     return resolveSettings(guildStore, this.cfg);
