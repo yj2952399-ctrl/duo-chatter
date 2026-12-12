@@ -123,7 +123,7 @@ export const COMMANDS = [
   {
     name: 'duo',
     description: '2体のbotによる自動会話を操作します',
-    defaultMemberPermissions: PermissionFlagsBits.ManageGuild,
+    defaultMemberPermissions: PermissionFlagsBits.ManageGuild.toString(), // ← ここ
     options: [
       {
         type: 1,
