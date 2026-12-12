@@ -1,8 +1,8 @@
-import { Client, GatewayIntentBits, Events } from 'discord.js';
+import { Client, GatewayIntentBits, Events, REST, Routes } from 'discord.js';
 import { config, validate } from './config.js';
 import { Store } from './store.js';
-import { Engine } from './engine.js';
-import { handleInteraction } from './commands.js';
+import { Manager } from './manager.js';
+import { handleInteraction, COMMANDS } from './commands.js';
 
 const log = {
   info: (m) => console.log(`[info] ${m}`),
@@ -16,32 +16,47 @@ if (errors.length) {
   process.exit(1);
 }
 
-const store = new Store('data/state.json');
-await store.load();
-
+const store = new Store('data/guilds');
 const bots = {
-  a: new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] }),
-  b: new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] }),
+  a: new Client({
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+  }),
+  b: new Client({
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+  }),
 };
-
-const engine = new Engine({ bots, cfg: config, store, log });
+const manager = new Manager({ bots, cfg: config, store, log });
 
 let readyCount = 0;
-const onReady = (key) => () => {
+const onReady = (key) => async () => {
   log.info(`${key.toUpperCase()} 起動: ${bots[key].user.tag}`);
   readyCount += 1;
   if (readyCount < 2) return;
-
-  const channelId = store.data.channelId ?? config.channelId;
-  if (!config.autoStart || !channelId) return;
-  engine.start(channelId, 'autostart').catch((err) => log.error(`自動開始失敗: ${err.message}`));
+  if (config.autoStart) await manager.restoreAll();
 };
 
 bots.a.once(Events.ClientReady, onReady('a'));
 bots.b.once(Events.ClientReady, onReady('b'));
 
 bots.a.on(Events.InteractionCreate, (i) => {
-  handleInteraction(i, { engine, cfg: config }).catch((err) => log.error(`interaction: ${err.message}`));
+  handleInteraction(i, { manager }).catch((err) => log.error(`interaction: ${err.message}`));
+});
+
+// 参加した鯖にその場でコマンドを登録(グローバル反映待ちを回避)
+bots.a.on(Events.GuildCreate, async (guild) => {
+  log.info(`参加: ${guild.name} (${guild.id})`);
+  for (const key of ['a', 'b']) {
+    const rest = new REST({ version: '10' }).setToken(config.tokens[key]);
+    const appId = config.tokens[key].split('.')[0];
+    await rest
+      .put(Routes.applicationGuildCommands(appId, guild.id), { body: COMMANDS })
+      .catch((err) => log.warn(`[${guild.id}] コマンド登録失敗: ${err.message}`));
+  }
+});
+
+bots.a.on(Events.GuildDelete, (guild) => {
+  log.info(`退出: ${guild.id}`);
+  manager.forget(guild.id);
 });
 
 for (const [key, client] of Object.entries(bots)) {
@@ -50,7 +65,6 @@ for (const [key, client] of Object.entries(bots)) {
 
 const shutdown = async (sig) => {
   log.info(`${sig} 受信、終了します`);
-  engine.stop('shutdown');
   await Promise.allSettled(Object.values(bots).map((c) => c.destroy()));
   process.exit(0);
 };
