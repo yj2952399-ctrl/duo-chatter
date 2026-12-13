@@ -22,6 +22,11 @@ export const DEFAULTS = {
   aiTimeoutMs: 12000,
   customTopics: [],
   disabledCategories: [],
+  webhookEnabled: false,
+  webhookCount: 2,
+  webhookNames: [],
+  webhookAvatar: '',
+  webhooks: {},
 };
 
 export const SPEED_PRESETS = {
@@ -126,6 +131,21 @@ export function sanitizePatch(patch) {
         out[key] = Array.isArray(raw)
           ? raw.filter((t) => t && typeof t.label === 'string' && t.label.trim()).map(normalizeCustomTopic).slice(0, 100)
           : [];
+        break;
+      case 'webhookEnabled':
+        out[key] = Boolean(raw);
+        break;
+      case 'webhookCount':
+        if (n !== null) out[key] = clamp(n, 2, 10);
+        break;
+      case 'webhookNames':
+        out[key] = Array.isArray(raw) ? raw.filter((x) => typeof x === 'string').map((x) => x.slice(0, 32)).slice(0, 10) : [];
+        break;
+      case 'webhookAvatar':
+        out[key] = typeof raw === 'string' ? raw.slice(0, 500) : '';
+        break;
+      case 'webhooks':
+        out[key] = raw && typeof raw === 'object' ? raw : {};
         break;
       default:
         break;
