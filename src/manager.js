@@ -88,13 +88,22 @@ export class Manager {
     return resolveSettings(guildStore, this.cfg);
   }
 
+  async setupWebhooks(guildId, channelId) {
+    const engine = await this.#engineFor(guildId);
+    return engine.setupWebhooks(channelId);
+  }
+
+  async clearWebhooks(guildId, channelId) {
+    const engine = await this.#engineFor(guildId);
+    return engine.clearWebhooks(channelId);
+  }
+
   forget(guildId) {
     this.#engines.get(guildId)?.stop('guild-removed');
     this.#engines.delete(guildId);
     this.store.drop(guildId);
   }
 
-  /** 再起動後、autoStart が立っているギルドを復帰させる */
   async restoreAll() {
     const ids = await this.store.listGuildIds();
     for (const guildId of ids) {
