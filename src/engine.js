@@ -22,10 +22,11 @@ export class BotMissingError extends Error {
 }
 
 export class MissingPermissionError extends Error {
-  constructor({ key, channelName }) {
-    super(`bot ${key.toUpperCase()} に #${channelName} への権限がありません`);
+  constructor({ key, channelName, reason = '送信' }) {
+    super(`bot ${key.toUpperCase()} に #${channelName} の${reason}権限がありません`);
     this.name = 'MissingPermissionError';
     this.key = key;
+    this.reason = reason;
   }
 }
 
@@ -102,6 +103,14 @@ export class Engine {
     return c;
   }
 
+  async #memberPerms(guild, key, channel) {
+    const clientId = this.bots[key].user?.id;
+    if (!clientId) return { member: null, perms: null };
+    const member = await guild.members.fetch(clientId).catch(() => null);
+    if (!member) return { member: null, perms: null };
+    return { member, perms: channel.permissionsFor(member) };
+  }
+
   async checkChannel(channelId) {
     const channel = await this.#resolveAnyChannel(channelId);
     if (!channel) throw new Error('チャンネルが見つかりません(両方のbotが参加・閲覧できるか確認してください)');
@@ -114,32 +123,27 @@ export class Engine {
       : PermissionFlagsBits.SendMessages;
 
     for (const key of ['a', 'b']) {
-      const clientId = this.bots[key].user?.id;
-      if (!clientId) {
-        missing.push({ key, invite: null });
-        continue;
-      }
-      const member = await guild.members.fetch(clientId).catch(() => null);
+      const { member, perms } = await this.#memberPerms(guild, key, channel);
       if (!member) {
-        missing.push({ key, invite: inviteFor(clientId) });
+        missing.push({ key, invite: this.bots[key].user?.id ? inviteFor(this.bots[key].user.id) : null });
         continue;
       }
-      const perms = channel.permissionsFor(member);
-      if (!perms?.has(PermissionFlagsBits.ViewChannel) || !perms.has(need)) {
-        denied.push({ key, channelName: channel.name });
+      if (!perms || !perms.has(PermissionFlagsBits.ViewChannel)) {
+        denied.push({ key, channelName: channel.name, reason: '閲覧' });
+        continue;
+      }
+      if (!perms.has(need)) {
+        denied.push({ key, channelName: channel.name, reason: '送信' });
       }
     }
 
+    let webhookDenied = false;
     if (this.settings.webhookEnabled) {
-      const clientId = this.bots.a.user?.id;
-      const member = clientId ? await guild.members.fetch(clientId).catch(() => null) : null;
-      const perms = member ? channel.permissionsFor(member) : null;
-      if (perms && !perms.has(PermissionFlagsBits.ManageWebhooks)) {
-        denied.push({ key: 'a', channelName: `${channel.name} (ウェブフックの管理)` });
-      }
+      const { perms } = await this.#memberPerms(guild, 'a', channel);
+      if (!perms || !perms.has(PermissionFlagsBits.ManageWebhooks)) webhookDenied = true;
     }
 
-    return { channel, guild, missing, denied };
+    return { channel, guild, missing, denied, webhookDenied };
   }
 
   async setupWebhooks(channelId) {
@@ -232,8 +236,13 @@ export class Engine {
 
     this.settings = resolveSettings(this.store, this.cfg);
 
+    const wantWebhook = this.settings.webhookEnabled && !report.webhookDenied;
+    if (this.settings.webhookEnabled && report.webhookDenied) {
+      this.log.warn(`[${this.guildId}] ウェブフック管理権限がないためbot投稿で開始`);
+    }
+
     let participants;
-    if (this.settings.webhookEnabled) {
+    if (wantWebhook) {
       const count = Math.max(2, Math.min(10, this.settings.webhookCount || 2));
       let hooks = null;
       try {
