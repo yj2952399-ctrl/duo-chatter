@@ -8,7 +8,7 @@ function describe(err) {
     return `${err.message}\n招待: ${err.invite ?? '(招待リンク不明)'}`;
   }
   if (err instanceof MissingPermissionError) {
-    return `${err.message}\n(権限を付与するか、チャンネルの権限設定を確認してください)`;
+    return `${err.message}\n(権限を付与するか、チャンネルの権限上書きを確認してください)`;
   }
   return err.message;
 }
@@ -322,7 +322,8 @@ export async function handleInteraction(interaction, ctx) {
 
     const problems = [];
     for (const m of report.missing) problems.push(`bot ${m.key.toUpperCase()} が未参加 → ${m.invite ?? '(招待リンク不明)'}`);
-    for (const d of report.denied) problems.push(`bot ${d.key.toUpperCase()} に #${d.channelName} への権限なし`);
+    for (const d of report.denied) problems.push(`bot ${d.key.toUpperCase()} に #${d.channelName} の${d.reason}権限なし`);
+    if (report.webhookDenied) problems.push('Webhookを使うには bot A に「ウェブフックの管理」権限が必要');
 
     if (problems.length) {
       return interaction.editReply(`<#${target.id}> を保存しました。開始前に以下を解消してください。\n${problems.join('\n')}`);
@@ -648,8 +649,8 @@ export const COMMANDS = [
         name: 'webhook-setup',
         description: 'Webhookを発行して人数を設定(投稿の見た目を変更)',
         options: [
-          { type: 7, name: 'channel', description: '対象チャンネル(未指定なら保存済み)' },
           { type: 4, name: 'count', description: '人数(2〜10)', required: true, min_value: 2, max_value: 10 },
+          { type: 7, name: 'channel', description: '対象チャンネル(未指定なら保存済み)' },
           { type: 3, name: 'names', description: 'カンマ区切りの名前(例: 太郎,次郎)' },
           { type: 3, name: 'avatar', description: 'アイコン画像URL(全員共通)' },
         ],
