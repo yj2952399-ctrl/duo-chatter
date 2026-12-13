@@ -1,6 +1,7 @@
 import { PermissionFlagsBits } from 'discord.js';
 import { BotMissingError, MissingPermissionError, inviteFor } from './engine.js';
 import { SPEED_PRESETS } from './settings.js';
+import { TOPICS, CATEGORIES } from './brain/corpus.js';
 
 function describe(err) {
   if (err instanceof BotMissingError) {
@@ -32,6 +33,8 @@ function summary(s, cfg) {
     `タイピング  : ${sec(s.typingMinMs)} 〜 ${sec(s.typingMaxMs)}`,
     `最大発言数  : ${s.maxTurns ? `${s.maxTurns}回` : '無制限'}`,
     `話題の長さ  : ${s.topicLengthMin} 〜 ${s.topicLengthMax} 発言`,
+    `話題ストック: 組み込み${TOPICS.length} / 無効${s.disabledCategories.length} / 自作${s.customTopics.length}`,
+    `話題メモリ  : ${s.topicMemory}件`,
     `リアクション: ${pct(s.reactChance)}`,
     `連投        : ${pct(s.repeatChance)}`,
     `履歴参照    : 直近 ${s.historyDepth} 発言`,
@@ -112,6 +115,11 @@ async function handleConfig(interaction, { manager }) {
       note = '1話題あたりの発言数を変更しました';
       break;
     }
+    case 'topicmemory': {
+      patch = { topicMemory: int('count', true) };
+      note = '直近の話題を避ける件数を変更しました';
+      break;
+    }
     case 'historydepth': {
       patch = { historyDepth: int('depth', true) };
       note = 'AIが参照する履歴数を変更しました';
@@ -158,6 +166,56 @@ async function handleConfig(interaction, { manager }) {
         return interaction.reply({ content: '変更する項目を1つ以上指定してください', ephemeral: true });
       }
       note = 'AIパラメータを変更しました';
+      break;
+    }
+    case 'topics': {
+      const s = await manager.settingsFor(guildId);
+      const counts = new Map();
+      for (const t of TOPICS) counts.set(t.category, (counts.get(t.category) ?? 0) + 1);
+      const lines = Object.entries(CATEGORIES).map(([key, label]) => {
+        const off = s.disabledCategories.includes(key);
+        return `${off ? '×' : '○'} ${label} (${counts.get(key) ?? 0})`;
+      });
+      return interaction.reply({
+        content: `組み込み話題: ${TOPICS.length}件\n${lines.join('\n')}\n自作: ${s.customTopics.length}件`,
+        ephemeral: true,
+      });
+    }
+    case 'category': {
+      const name = interaction.options.getString('name', true);
+      const enabled = interaction.options.getBoolean('enabled', true);
+      const s = await manager.settingsFor(guildId);
+      const set = new Set(s.disabledCategories);
+      if (enabled) set.delete(name);
+      else set.add(name);
+      patch = { disabledCategories: [...set] };
+      note = `${CATEGORIES[name]} を${enabled ? '有効' : '無効'}にしました`;
+      break;
+    }
+    case 'topic-add': {
+      const split = (v) => (v ? v.split(';').map((x) => x.trim()).filter(Boolean) : []);
+      const entry = {
+        label: interaction.options.getString('label', true).trim(),
+        open: split(interaction.options.getString('open', true)),
+        react: split(interaction.options.getString('react')),
+        expand: split(interaction.options.getString('expand')),
+        agree: split(interaction.options.getString('agree')),
+        close: split(interaction.options.getString('close')),
+      };
+      const s = await manager.settingsFor(guildId);
+      patch = { customTopics: [...s.customTopics.filter((t) => t.label !== entry.label), entry] };
+      note = `話題「${entry.label}」を追加しました`;
+      break;
+    }
+    case 'topic-remove': {
+      const label = interaction.options.getString('label', true).trim();
+      const s = await manager.settingsFor(guildId);
+      const next = s.customTopics.filter((t) => t.label !== label);
+      if (next.length === s.customTopics.length) {
+        return interaction.reply({ content: `「${label}」は見つかりません`, ephemeral: true });
+      }
+      patch = { customTopics: next };
+      note = `話題「${label}」を削除しました`;
       break;
     }
     default:
@@ -247,7 +305,8 @@ export async function handleInteraction(interaction, ctx) {
     return interaction.reply({
       content:
         `稼働中 <#${s.channelId}>\n話題: ${s.topic?.label ?? '-'}\n発言数: ${s.turns}\n経過: ${mins}分\n` +
-        `全体稼働: ${manager.activeCount}サーバー\n間隔: ${sec(cfgS.minDelayMs)}〜${sec(cfgS.maxDelayMs)}`,
+        `全体稼働: ${manager.activeCount}サーバー\n間隔: ${sec(cfgS.minDelayMs)}〜${sec(cfgS.maxDelayMs)}\n` +
+        `話題: ${s.topic?.label ?? '-'} (${s.phase}/${s.topicLength})`,
       ephemeral: true,
     });
   }
@@ -397,6 +456,12 @@ export const COMMANDS = [
       },
       {
         type: 1,
+        name: 'topicmemory',
+        description: '直近何件の話題を避けるか',
+        options: [{ type: 4, name: 'count', description: '0〜40', required: true, min_value: 0, max_value: 40 }],
+      },
+      {
+        type: 1,
         name: 'historydepth',
         description: 'AIが参照する直近の発言数',
         options: [{ type: 4, name: 'depth', description: '1〜20', required: true, min_value: 1, max_value: 20 }],
@@ -454,6 +519,58 @@ export const COMMANDS = [
           { type: 4, name: 'max_chars', description: '10〜500' },
           { type: 4, name: 'timeout_ms', description: '1000〜60000' },
         ],
+      },
+      { type: 1, name: 'topics', description: '話題カテゴリの一覧と件数' },
+      {
+        type: 1,
+        name: 'category',
+        description: 'カテゴリの有効/無効を切り替え',
+        options: [
+          {
+            type: 3,
+            name: 'name',
+            description: 'カテゴリ',
+            required: true,
+            choices: [
+              { name: '食べ物', value: 'food' },
+              { name: '飲み物', value: 'drink' },
+              { name: '日常', value: 'daily' },
+              { name: 'PC・ガジェット', value: 'tech' },
+              { name: 'ゲーム', value: 'game' },
+              { name: '映画・アニメ・音楽', value: 'media' },
+              { name: '趣味', value: 'hobby' },
+              { name: '仕事・勉強', value: 'work' },
+              { name: '体調・運動', value: 'health' },
+              { name: '睡眠', value: 'sleep' },
+              { name: '天気・季節', value: 'weather' },
+              { name: '動物', value: 'animal' },
+              { name: '買い物', value: 'shopping' },
+              { name: '外出・旅行', value: 'travel' },
+              { name: '家・部屋', value: 'home' },
+              { name: '雑多', value: 'misc' },
+            ],
+          },
+          { type: 5, name: 'enabled', description: '有効にするなら true', required: true },
+        ],
+      },
+      {
+        type: 1,
+        name: 'topic-add',
+        description: '自作の話題を追加',
+        options: [
+          { type: 3, name: 'label', description: '話題名', required: true },
+          { type: 3, name: 'open', description: '切り出し文', required: true },
+          { type: 3, name: 'react', description: '反応文(; 区切りで複数)' },
+          { type: 3, name: 'expand', description: '掘り下げ文(; 区切り)' },
+          { type: 3, name: 'agree', description: '同意文(; 区切り)' },
+          { type: 3, name: 'close', description: '締め文(; 区切り)' },
+        ],
+      },
+      {
+        type: 1,
+        name: 'topic-remove',
+        description: '自作の話題を削除',
+        options: [{ type: 3, name: 'label', description: '話題名', required: true }],
       },
     ],
   },
