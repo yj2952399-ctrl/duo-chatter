@@ -1,4 +1,4 @@
-import { PermissionFlagsBits } from 'discord.js';
+import { PermissionFlagsBits, WebhookClient } from 'discord.js';
 import { sleep, randomInt, pick, chance } from './util.js';
 import { pickTopic, phaseOf, nextLine, applyPersona, buildPool } from './brain/corpus.js';
 import { aiLine } from './brain/ai.js';
@@ -6,7 +6,7 @@ import { inQuietHours } from './config.js';
 import { resolveSettings } from './settings.js';
 
 const REACTIONS = ['👍', '😂', '🤔', '👀', '🔥', '✨', '🙌', '😅'];
-const NAMES = { a: 'A', b: 'B' };
+const PARTICIPANT_NAMES = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'];
 const INVITE_PERMS = 68672; // 閲覧 + 送信 + 履歴 + リアクション
 
 export const inviteFor = (clientId) =>
@@ -23,7 +23,7 @@ export class BotMissingError extends Error {
 
 export class MissingPermissionError extends Error {
   constructor({ key, channelName }) {
-    super(`bot ${key.toUpperCase()} に #${channelName} への送信権限がありません`);
+    super(`bot ${key.toUpperCase()} に #${channelName} への権限がありません`);
     this.name = 'MissingPermissionError';
     this.key = key;
   }
@@ -36,6 +36,8 @@ export class Engine {
   #channels = new Map();
   #history = [];
   #wake = null;
+  #participants = [];
+  #webhookClients = new Map();
 
   constructor({ bots, cfg, store, log, guildId }) {
     this.bots = bots;
@@ -54,7 +56,6 @@ export class Engine {
     return this.#session;
   }
 
-  /** 設定変更を即時反映する */
   refreshSettings() {
     this.settings = resolveSettings(this.store, this.cfg);
     this.#wake?.();
@@ -88,6 +89,19 @@ export class Engine {
     return typingMinMs === typingMaxMs ? typingMinMs : randomInt(typingMinMs, typingMaxMs);
   }
 
+  #nameFor(i) {
+    return this.settings.webhookNames[i] ?? PARTICIPANT_NAMES[i] ?? `P${i + 1}`;
+  }
+
+  #webhookClient(w) {
+    let c = this.#webhookClients.get(w.id);
+    if (!c) {
+      c = new WebhookClient({ id: w.id, token: w.token });
+      this.#webhookClients.set(w.id, c);
+    }
+    return c;
+  }
+
   async checkChannel(channelId) {
     const channel = await this.#resolveAnyChannel(channelId);
     if (!channel) throw new Error('チャンネルが見つかりません(両方のbotが参加・閲覧できるか確認してください)');
@@ -115,7 +129,97 @@ export class Engine {
         denied.push({ key, channelName: channel.name });
       }
     }
+
+    if (this.settings.webhookEnabled) {
+      const clientId = this.bots.a.user?.id;
+      const member = clientId ? await guild.members.fetch(clientId).catch(() => null) : null;
+      const perms = member ? channel.permissionsFor(member) : null;
+      if (perms && !perms.has(PermissionFlagsBits.ManageWebhooks)) {
+        denied.push({ key: 'a', channelName: `${channel.name} (ウェブフックの管理)` });
+      }
+    }
+
     return { channel, guild, missing, denied };
+  }
+
+  async setupWebhooks(channelId) {
+    const channel = await this.#resolveAnyChannel(channelId);
+    if (!channel) throw new Error('チャンネルが見つかりません');
+    await this.checkChannel(channelId);
+    const count = Math.max(2, Math.min(10, this.settings.webhookCount || 2));
+    return this.#createWebhooks(channel, count);
+  }
+
+  async clearWebhooks(channelId) {
+    const saved = this.settings.webhooks?.[channelId] ?? [];
+    for (const w of saved) {
+      const wh = await this.bots.a.fetchWebhook(w.id).catch(() => null);
+      await wh?.delete('duo-chatter clear').catch(() => {});
+    }
+    const next = { ...(this.settings.webhooks ?? {}) };
+    delete next[channelId];
+    this.store.patch({ settings: { ...this.settings, webhooks: next } });
+    this.settings = resolveSettings(this.store, this.cfg);
+    return saved.length;
+  }
+
+  async #createWebhooks(channel, count) {
+    const saved = this.settings.webhooks?.[channel.id] ?? [];
+    const alive = [];
+
+    for (const w of saved) {
+      if (alive.length >= count) break;
+      const ok = await this.bots.a
+        .fetchWebhook(w.id)
+        .then((x) => x.channelId === channel.id)
+        .catch(() => false);
+      if (ok) alive.push(w);
+    }
+
+    for (const w of saved.slice(alive.length)) {
+      const wh = await this.bots.a.fetchWebhook(w.id).catch(() => null);
+      await wh?.delete('duo-chatter resize').catch(() => {});
+    }
+
+    while (alive.length < count) {
+      const name = this.#nameFor(alive.length);
+      const created = await channel.createWebhook({
+        name,
+        avatar: this.settings.webhookAvatar || undefined,
+        reason: 'duo-chatter',
+      });
+      alive.push({ id: created.id, token: created.token, name });
+    }
+
+    const next = { ...(this.settings.webhooks ?? {}), [channel.id]: alive };
+    this.store.patch({ settings: { ...this.settings, webhooks: next } });
+    this.settings = resolveSettings(this.store, this.cfg);
+    return alive;
+  }
+
+  async #ensureWebhooks(channel, count) {
+    const saved = this.settings.webhooks?.[channel.id] ?? [];
+    const alive = [];
+    for (const w of saved) {
+      if (alive.length >= count) break;
+      const ok = await this.bots.a
+        .fetchWebhook(w.id)
+        .then((x) => x.channelId === channel.id)
+        .catch(() => false);
+      if (ok) alive.push(w);
+    }
+    if (alive.length === count) return alive;
+    return this.#createWebhooks(channel, count);
+  }
+
+  #buildParticipants(count, webhooks) {
+    return Array.from({ length: count }, (_, i) => ({
+      name: this.#nameFor(i),
+      webhook: webhooks?.[i] ?? null,
+      botKey: i % 2 === 0 ? 'a' : 'b',
+      persona: i % 2 === 0 ? this.settings.personaA : this.settings.personaB,
+      tone: i % 2 === 0 ? this.settings.toneA : this.settings.toneB,
+    }));
   }
 
   async start(channelId, by = 'command') {
@@ -127,6 +231,22 @@ export class Engine {
     if (report.denied.length) throw new MissingPermissionError(report.denied[0]);
 
     this.settings = resolveSettings(this.store, this.cfg);
+
+    let participants;
+    if (this.settings.webhookEnabled) {
+      const count = Math.max(2, Math.min(10, this.settings.webhookCount || 2));
+      let hooks = null;
+      try {
+        hooks = await this.#ensureWebhooks(report.channel, count);
+      } catch (err) {
+        this.log.warn(`[${this.guildId}] webhook準備失敗、bot投稿で継続: ${err.message}`);
+      }
+      participants = this.#buildParticipants(count, hooks);
+    } else {
+      participants = this.#buildParticipants(2, null);
+    }
+
+    this.#participants = participants;
     this.#abort = new AbortController();
     this.#running = true;
     this.#history = [];
@@ -142,7 +262,7 @@ export class Engine {
       recentTopics: [],
     };
     this.store.patch({ running: true, channelId, startedAt: this.#session.startedAt });
-    this.log.info(`[${this.guildId}] 会話開始 channel=${channelId} by=${by}`);
+    this.log.info(`[${this.guildId}] 会話開始 channel=${channelId} by=${by} 人数=${participants.length}`);
 
     this.#loop().catch((err) => {
       this.log.error(`[${this.guildId}] ループ異常終了: ${err.stack ?? err}`);
@@ -163,8 +283,9 @@ export class Engine {
   }
 
   async say(channelId, text, as) {
-    const speaker = as === 'a' || as === 'b' ? as : chance(0.5) ? 'a' : 'b';
-    const channel = await this.#channelFor(speaker, channelId);
+    const p = this.#participants[0];
+    const key = as === 'a' || as === 'b' ? as : p?.botKey ?? 'a';
+    const channel = await this.#channelFor(key, channelId);
     await channel.sendTyping().catch(() => {});
     await sleep(this.#typingDelay());
     return channel.send({ content: text, allowedMentions: { parse: [] } });
@@ -186,6 +307,31 @@ export class Engine {
     if (!ch?.isTextBased()) throw new Error('テキストチャンネルを取得できません');
     this.#channels.set(cacheKey, ch);
     return ch;
+  }
+
+  async #sendAs(p, channel, text) {
+    if (p.webhook) {
+      try {
+        return await this.#webhookClient(p.webhook).send({
+          content: text,
+          username: p.name,
+          avatarURL: this.settings.webhookAvatar || undefined,
+          allowedMentions: { parse: [] },
+        });
+      } catch (err) {
+        this.log.warn(`[${this.guildId}] webhook送信失敗、bot投稿に切替: ${err.message}`);
+        p.webhook = null;
+      }
+    }
+    const ch = await this.#channelFor(p.botKey, channel.id);
+    return ch.send({ content: text, allowedMentions: { parse: [] } });
+  }
+
+  async #react(channelId, messageId) {
+    const key = chance(0.5) ? 'a' : 'b';
+    const ch = await this.#channelFor(key, channelId).catch(() => null);
+    const target = await ch?.messages.fetch(messageId).catch(() => null);
+    await target?.react(pick(REACTIONS)).catch(() => {});
   }
 
   async #loop() {
@@ -213,6 +359,7 @@ export class Engine {
   async #turn(signal) {
     const s = this.#session;
     const st = this.settings;
+    const ps = this.#participants;
 
     if (!s.topic || s.phase >= s.topicLength) {
       const pool = buildPool(st.disabledCategories, st.customTopics);
@@ -229,31 +376,37 @@ export class Engine {
       if (s.recentTopics.length > 40) s.recentTopics.shift();
     }
 
-    const speaker = s.lastSpeaker
-      ? chance(st.repeatChance)
-        ? s.lastSpeaker
-        : s.lastSpeaker === 'a'
-          ? 'b'
-          : 'a'
-      : chance(0.5)
-        ? 'a'
-        : 'b';
-    const other = speaker === 'a' ? 'b' : 'a';
+    let idx;
+    if (s.lastSpeaker === null) {
+      idx = randomInt(0, ps.length - 1);
+    } else if (ps.length === 1) {
+      idx = 0;
+    } else if (chance(st.repeatChance)) {
+      idx = s.lastSpeaker;
+    } else {
+      do {
+        idx = randomInt(0, ps.length - 1);
+      } while (idx === s.lastSpeaker);
+    }
+
+    const speaker = ps[idx];
+    const others = ps.filter((_, i) => i !== idx);
+    const other = others.length ? pick(others) : speaker;
     const phase = phaseOf(s.phase);
 
     const transcript =
       this.#history
         .slice(-st.historyDepth)
-        .map((h) => `${NAMES[h.by]}: ${h.text}`)
+        .map((h) => `${ps[h.by]?.name ?? '?'}: ${h.text}`)
         .join('\n') || '(まだ会話なし)';
 
     let text = null;
     if (st.aiEnabled && this.cfg.ai.enabled) {
       text = await aiLine({
         cfg: this.cfg,
-        persona: speaker === 'a' ? st.personaA : st.personaB,
-        speakerName: NAMES[speaker],
-        otherName: NAMES[other],
+        persona: speaker.persona,
+        speakerName: speaker.name,
+        otherName: other.name,
         transcript,
         temperature: st.aiTemperature,
         maxTokens: st.aiMaxTokens,
@@ -262,28 +415,26 @@ export class Engine {
       });
     }
 
-    if (!text) text = nextLine({ topic: s.topic, phase, otherName: NAMES[other] });
-    text = applyPersona(speaker, text, { a: st.toneA, b: st.toneB });
+    if (!text) text = nextLine({ topic: s.topic, phase, otherName: other.name });
+    text = applyPersona(speaker.tone, text, { a: st.toneA, b: st.toneB });
 
-    const channel = await this.#channelFor(speaker, s.channelId);
-    await channel.sendTyping().catch(() => {});
+    const channel = await this.#channelFor(speaker.botKey, s.channelId);
+    if (!speaker.webhook) await channel.sendTyping().catch(() => {});
     await this.#wait(this.#typingDelay(), signal);
     if (signal.aborted) return;
 
-    const msg = await channel.send({ content: text, allowedMentions: { parse: [] } });
+    const msg = await this.#sendAs(speaker, channel, text);
 
     if (chance(st.reactChance) && s.lastMessageId && s.lastMessageId !== msg.id) {
-      const prevChannel = await this.#channelFor(other, s.channelId).catch(() => null);
-      const target = await prevChannel?.messages.fetch(s.lastMessageId).catch(() => null);
-      await target?.react(pick(REACTIONS)).catch(() => {});
+      await this.#react(s.channelId, s.lastMessageId);
     }
 
-    this.#history.push({ by: speaker, text });
+    this.#history.push({ by: idx, text });
     if (this.#history.length > 30) this.#history.shift();
 
     s.turns += 1;
     s.phase += 1;
-    s.lastSpeaker = speaker;
+    s.lastSpeaker = idx;
     s.lastMessageId = msg.id;
     this.store.patch({ turns: s.turns, topic: s.topic?.id ?? null });
   }
