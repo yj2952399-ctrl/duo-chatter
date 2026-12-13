@@ -1,4 +1,9 @@
-import { PermissionFlagsBits } from 'discord.js';
+import {
+  PermissionFlagsBits,
+  ModalBuilder,
+  FileUploadBuilder,
+  LabelBuilder,
+} from 'discord.js';
 import { BotMissingError, MissingPermissionError, inviteFor } from './engine.js';
 import { SPEED_PRESETS } from './settings.js';
 import { TOPICS, CATEGORIES } from './brain/corpus.js';
@@ -28,6 +33,8 @@ function guard(interaction) {
 const sec = (ms) => `${(ms / 1000).toFixed(ms % 1000 === 0 ? 0 : 1)}秒`;
 const pct = (v) => `${Math.round(v * 100)}%`;
 
+const MAX_AVATAR_BYTES = 8 * 1024 * 1024;
+
 function summary(s, cfg) {
   const quiet = s.quietHours ? `${s.quietHours.from}時〜${s.quietHours.to}時` : 'なし';
   return [
@@ -50,6 +57,85 @@ function summary(s, cfg) {
     `同鯖上限    : ${cfg.maxActiveGuilds}サーバー(全体設定)`,
     '```',
   ].join('\n');
+}
+
+// ---------------------------------------------------------------
+// Webhookアイコン選択モーダル
+// ---------------------------------------------------------------
+async function handleAvatarModal(interaction, { manager }) {
+  if (!guard(interaction)) return;
+
+  const guildId = interaction.guildId;
+  const channelId = interaction.customId.split(':')[1];
+  if (!channelId) {
+    return interaction.reply({ content: '対象チャンネルが不明です', ephemeral: true });
+  }
+
+  const s = await manager.settingsFor(guildId);
+  const count = Math.max(2, Math.min(10, s.webhookCount || 2));
+
+  await interaction.deferReply({ ephemeral: true });
+
+  let files = [];
+  try {
+    files = [...interaction.fields.getUploadedFiles('avatars', true).values()];
+  } catch {
+    files = [];
+  }
+  files = files.slice(0, count);
+
+  const buffers = [];
+  const skipped = [];
+  for (const att of files) {
+    if (att.size > MAX_AVATAR_BYTES) {
+      skipped.push(att.name);
+      continue;
+    }
+    if (att.contentType && !att.contentType.startsWith('image/')) {
+      skipped.push(att.name);
+      continue;
+    }
+    const res = await fetch(att.url).catch(() => null);
+    if (!res?.ok) {
+      skipped.push(att.name);
+      continue;
+    }
+    buffers.push(Buffer.from(await res.arrayBuffer()));
+  }
+
+  if (!buffers.length) {
+    return interaction.editReply(
+      '画像を読み込めませんでした。もう一度 `/duo-config webhook-setup` からやり直してください' +
+        (skipped.length ? `\n対象外: ${skipped.join(', ')}` : ''),
+    );
+  }
+
+  let list;
+  try {
+    list = await manager.setupWebhooks(guildId, channelId);
+  } catch (err) {
+    return interaction.editReply(`Webhook発行に失敗しました: ${describe(err)}`);
+  }
+
+  const failed = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const wh = await manager.bots.a.fetchWebhook(list[i].id).catch(() => null);
+    if (!wh) {
+      failed.push(list[i].name);
+      continue;
+    }
+    const avatar = buffers[i] ?? null;
+    await wh.edit({ avatar, reason: 'duo-chatter avatar' }).catch(() => failed.push(list[i].name));
+  }
+
+  const lines = list.map((w, i) => `・${w.name}${buffers[i] ? ' (画像あり)' : ''}`);
+  return interaction.editReply(
+    `<#${channelId}> に ${list.length}人分のWebhookを発行しました。\n` +
+      `${lines.join('\n')}\n` +
+      (skipped.length ? `読み込みを飛ばした画像: ${skipped.join(', ')}\n` : '') +
+      (failed.length ? `アイコン設定に失敗: ${failed.join(', ')}\n` : '') +
+      '`/duo start` でこの人数の会話になります。',
+  );
 }
 
 async function handleConfig(interaction, { manager }) {
@@ -238,23 +324,45 @@ async function handleConfig(interaction, { manager }) {
         .filter(Boolean);
       const avatar = interaction.options.getString('avatar') ?? '';
 
-      await interaction.deferReply({ ephemeral: true });
       await manager.updateSettings(guildId, {
         webhookEnabled: true,
         webhookCount: count,
         webhookNames: names,
         webhookAvatar: avatar,
       });
-      try {
-        const list = await manager.setupWebhooks(guildId, target);
-        return interaction.editReply(
-          `<#${target}> に ${list.length}人分のWebhookを発行しました。\n` +
-            `${list.map((w) => `・${w.name}`).join('\n')}\n` +
-            '`/duo start` でこの人数の会話になります。',
-        );
-      } catch (err) {
-        return interaction.editReply(`Webhook発行に失敗しました: ${describe(err)}`);
+
+      // 共通アイコンURLが指定されたら従来どおり即実行
+      if (avatar) {
+        await interaction.deferReply({ ephemeral: true });
+        try {
+          const list = await manager.setupWebhooks(guildId, target);
+          return interaction.editReply(
+            `<#${target}> に ${list.length}人分のWebhookを発行しました。\n` +
+              `${list.map((w) => `・${w.name}`).join('\n')}\n` +
+              '`/duo start` でこの人数の会話になります。',
+          );
+        } catch (err) {
+          return interaction.editReply(`Webhook発行に失敗しました: ${describe(err)}`);
+        }
       }
+
+      // 写真を選ばせる
+      const modal = new ModalBuilder()
+        .setCustomId(`duo-avatar:${target}`)
+        .setTitle('アイコン画像を選択');
+      modal.addComponents(
+        new LabelBuilder()
+          .setLabel(`アイコン画像(${count}枚まで)`)
+          .setDescription('選んだ順に A, B, C… へ割り当てます。足りない人は既定アイコンになります')
+          .setFileUploadComponent(
+            new FileUploadBuilder()
+              .setCustomId('avatars')
+              .setMinValues(1)
+              .setMaxValues(count)
+              .setRequired(),
+          ),
+      );
+      return interaction.showModal(modal);
     }
     case 'webhook-off': {
       const store = await manager.store.loadGuild(guildId);
@@ -273,7 +381,8 @@ async function handleConfig(interaction, { manager }) {
         content:
           `Webhook: ${s.webhookEnabled ? '有効' : '無効'}\n人数: ${s.webhookCount}\n` +
           `保存チャンネル: ${target ? `<#${target}>` : '未設定'}\n登録: ${list.length}件\n` +
-          `名前: ${s.webhookNames.join(', ') || '(既定のA,B,...)'}`,
+          `名前: ${s.webhookNames.join(', ') || '(既定のA,B,...)'}\n` +
+          `アイコン: ${s.webhookAvatar ? '共通URL' : '各Webhook個別(写真)'}`,
         ephemeral: true,
       });
     }
@@ -295,6 +404,9 @@ async function handleConfig(interaction, { manager }) {
 }
 
 export async function handleInteraction(interaction, ctx) {
+  if (interaction.isModalSubmit() && interaction.customId.startsWith('duo-avatar:')) {
+    return handleAvatarModal(interaction, ctx);
+  }
   if (!interaction.isChatInputCommand()) return;
   if (interaction.commandName === 'duo-config') return handleConfig(interaction, ctx);
   if (interaction.commandName !== 'duo') return;
@@ -652,7 +764,7 @@ export const COMMANDS = [
           { type: 4, name: 'count', description: '人数(2〜10)', required: true, min_value: 2, max_value: 10 },
           { type: 7, name: 'channel', description: '対象チャンネル(未指定なら保存済み)' },
           { type: 3, name: 'names', description: 'カンマ区切りの名前(例: 太郎,次郎)' },
-          { type: 3, name: 'avatar', description: 'アイコン画像URL(全員共通)' },
+          { type: 3, name: 'avatar', description: '共通アイコンURL(省略すると画像アップロード画面)' },
         ],
       },
       { type: 1, name: 'webhook-off', description: 'Webhookを解除してbot投稿に戻す' },
