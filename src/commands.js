@@ -7,6 +7,9 @@ function describe(err) {
   if (err instanceof BotMissingError) {
     return `${err.message}\n招待: ${err.invite ?? '(招待リンク不明)'}`;
   }
+  if (err instanceof MissingPermissionError) {
+    return `${err.message}\n(権限を付与するか、チャンネルの権限設定を確認してください)`;
+  }
   return err.message;
 }
 
@@ -39,6 +42,7 @@ function summary(s, cfg) {
     `連投        : ${pct(s.repeatChance)}`,
     `履歴参照    : 直近 ${s.historyDepth} 発言`,
     `静かな時間  : ${quiet}`,
+    `Webhook     : ${s.webhookEnabled ? `有効 (${s.webhookCount}人)` : '無効'}`,
     `AI          : ${s.aiEnabled ? '有効' : '無効'}${cfg.ai.enabled ? '' : ' (API未設定)'}`,
     `AI調整      : temp ${s.aiTemperature} / ${s.aiMaxTokens}tok / ${s.aiMaxChars}字 / ${s.aiTimeoutMs}ms`,
     `人格A       : ${s.personaA}`,
@@ -218,6 +222,70 @@ async function handleConfig(interaction, { manager }) {
       note = `話題「${label}」を削除しました`;
       break;
     }
+    case 'webhook-setup': {
+      const store = await manager.store.loadGuild(guildId);
+      const target = interaction.options.getChannel('channel')?.id ?? store.data.channelId;
+      if (!target) {
+        return interaction.reply({
+          content: 'チャンネルを指定するか、先に `/duo channel` で保存してください',
+          ephemeral: true,
+        });
+      }
+      const count = int('count', true);
+      const names = (interaction.options.getString('names') ?? '')
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean);
+      const avatar = interaction.options.getString('avatar') ?? '';
+
+      await interaction.deferReply({ ephemeral: true });
+      await manager.updateSettings(guildId, {
+        webhookEnabled: true,
+        webhookCount: count,
+        webhookNames: names,
+        webhookAvatar: avatar,
+      });
+      try {
+        const list = await manager.setupWebhooks(guildId, target);
+        return interaction.editReply(
+          `<#${target}> に ${list.length}人分のWebhookを発行しました。\n` +
+            `${list.map((w) => `・${w.name}`).join('\n')}\n` +
+            '`/duo start` でこの人数の会話になります。',
+        );
+      } catch (err) {
+        return interaction.editReply(`Webhook発行に失敗しました: ${describe(err)}`);
+      }
+    }
+    case 'webhook-off': {
+      const store = await manager.store.loadGuild(guildId);
+      const target = interaction.options.getChannel('channel')?.id ?? store.data.channelId;
+      await manager.updateSettings(guildId, { webhookEnabled: false });
+      if (target) await manager.clearWebhooks(guildId, target).catch(() => {});
+      note = 'Webhookを解除し、bot投稿に戻しました';
+      break;
+    }
+    case 'webhook-status': {
+      const s = await manager.settingsFor(guildId);
+      const store = await manager.store.loadGuild(guildId);
+      const target = store.data.channelId;
+      const list = target ? s.webhooks?.[target] ?? [] : [];
+      return interaction.reply({
+        content:
+          `Webhook: ${s.webhookEnabled ? '有効' : '無効'}\n人数: ${s.webhookCount}\n` +
+          `保存チャンネル: ${target ? `<#${target}>` : '未設定'}\n登録: ${list.length}件\n` +
+          `名前: ${s.webhookNames.join(', ') || '(既定のA,B,...)'}`,
+        ephemeral: true,
+      });
+    }
+    case 'webhook-clear': {
+      const store = await manager.store.loadGuild(guildId);
+      const target = interaction.options.getChannel('channel')?.id ?? store.data.channelId;
+      if (!target) return interaction.reply({ content: '対象チャンネルがありません', ephemeral: true });
+      const n = await manager.clearWebhooks(guildId, target);
+      patch = { webhookEnabled: false };
+      note = `${n}件のWebhookを削除しました`;
+      break;
+    }
     default:
       return;
   }
@@ -254,7 +322,7 @@ export async function handleInteraction(interaction, ctx) {
 
     const problems = [];
     for (const m of report.missing) problems.push(`bot ${m.key.toUpperCase()} が未参加 → ${m.invite ?? '(招待リンク不明)'}`);
-    for (const d of report.denied) problems.push(`bot ${d.key.toUpperCase()} に #${d.channelName} への送信権限なし`);
+    for (const d of report.denied) problems.push(`bot ${d.key.toUpperCase()} に #${d.channelName} への権限なし`);
 
     if (problems.length) {
       return interaction.editReply(`<#${target.id}> を保存しました。開始前に以下を解消してください。\n${problems.join('\n')}`);
@@ -283,7 +351,9 @@ export async function handleInteraction(interaction, ctx) {
     } catch (err) {
       return interaction.editReply(`開始できませんでした。\n${describe(err)}`);
     }
-    return interaction.editReply(`<#${target.id}> で会話を開始しました。停止は \`/duo stop\``);
+    const s = await manager.settingsFor(guildId);
+    const people = s.webhookEnabled ? ` / ${s.webhookCount}人` : '';
+    return interaction.editReply(`<#${target.id}> で会話を開始しました${people}。停止は \`/duo stop\``);
   }
 
   if (sub === 'stop') {
@@ -304,9 +374,10 @@ export async function handleInteraction(interaction, ctx) {
     const cfgS = await manager.settingsFor(guildId);
     return interaction.reply({
       content:
-        `稼働中 <#${s.channelId}>\n話題: ${s.topic?.label ?? '-'}\n発言数: ${s.turns}\n経過: ${mins}分\n` +
-        `全体稼働: ${manager.activeCount}サーバー\n間隔: ${sec(cfgS.minDelayMs)}〜${sec(cfgS.maxDelayMs)}\n` +
-        `話題: ${s.topic?.label ?? '-'} (${s.phase}/${s.topicLength})`,
+        `稼働中 <#${s.channelId}>\n話題: ${s.topic?.label ?? '-'} (${s.phase}/${s.topicLength})\n` +
+        `発言数: ${s.turns}\n経過: ${mins}分\n全体稼働: ${manager.activeCount}サーバー\n` +
+        `間隔: ${sec(cfgS.minDelayMs)}〜${sec(cfgS.maxDelayMs)}\n` +
+        `Webhook: ${cfgS.webhookEnabled ? `有効 (${cfgS.webhookCount}人)` : '無効'}`,
       ephemeral: true,
     });
   }
@@ -442,7 +513,7 @@ export const COMMANDS = [
       {
         type: 1,
         name: 'repeatchance',
-        description: '同じbotが連投する確率(%)',
+        description: '同じ参加者が連投する確率(%)',
         options: [{ type: 10, name: 'percent', description: '0〜100', required: true }],
       },
       {
@@ -479,7 +550,7 @@ export const COMMANDS = [
       {
         type: 1,
         name: 'persona',
-        description: 'botの人格を変更',
+        description: '参加者の人格を変更',
         options: [
           {
             type: 3,
@@ -572,6 +643,20 @@ export const COMMANDS = [
         description: '自作の話題を削除',
         options: [{ type: 3, name: 'label', description: '話題名', required: true }],
       },
+      {
+        type: 1,
+        name: 'webhook-setup',
+        description: 'Webhookを発行して人数を設定(投稿の見た目を変更)',
+        options: [
+          { type: 7, name: 'channel', description: '対象チャンネル(未指定なら保存済み)' },
+          { type: 4, name: 'count', description: '人数(2〜10)', required: true, min_value: 2, max_value: 10 },
+          { type: 3, name: 'names', description: 'カンマ区切りの名前(例: 太郎,次郎)' },
+          { type: 3, name: 'avatar', description: 'アイコン画像URL(全員共通)' },
+        ],
+      },
+      { type: 1, name: 'webhook-off', description: 'Webhookを解除してbot投稿に戻す' },
+      { type: 1, name: 'webhook-status', description: 'Webhook設定の状態' },
+      { type: 1, name: 'webhook-clear', description: '発行済みWebhookを削除' },
     ],
   },
 ];
